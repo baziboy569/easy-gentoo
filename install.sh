@@ -14,6 +14,7 @@ MIRROR=${MIRROR:-https://distfiles.gentoo.org}
 STEP2=/root/gentoo-install-step2.sh      # path inside the new system
 LOG=/var/log/gentoo-install.log          # path inside the new system
 CAN_RESUME=no
+SELF=$(readlink -f "$0")
 
 say()  { printf '\n\033[1;32m>>> %s\033[0m\n' "$*"; }
 warn() { printf '\033[1;33m!!! %s\033[0m\n' "$*" >&2; }
@@ -26,7 +27,7 @@ on_error() {
     warn "Something failed (line $line, exit code $code)."
     if [[ $CAN_RESUME == yes ]]; then
         warn "Don't reboot. Fix the problem (often just the internet), then run:"
-        warn "    bash install.sh --resume"
+        warn "    bash $SELF --resume"
         warn "Full log: $TARGET$LOG"
     fi
     exit "$code"
@@ -106,7 +107,7 @@ check_environment() {
 }
 
 ask_questions() {
-    local disks=() name size type ro model bytes
+    local disks=() name size type ro model bytes check_tz=no
 
     while read -r name size type ro model; do
         [[ $type == disk && $ro == 0 ]] || continue
@@ -123,6 +124,14 @@ ask_questions() {
     fi
     bytes=$(lsblk -bdno SIZE "$DISK")
     (( bytes >= 30 * 1000 ** 3 )) || die "$DISK is too small. You need at least 30 GB."
+
+    if [[ $BOOT_MODE == uefi ]]; then
+        choose BOOTLOADER "Which boot manager? (GRUB is the safe pick, systemd-boot is smaller and simpler)" \
+            grub systemd-boot
+    else
+        BOOTLOADER=grub
+        echo "Using GRUB, because systemd-boot needs UEFI and this PC started in BIOS mode."
+    fi
 
     choose DESKTOP "Which desktop?" kde xfce gnome none
     if [[ $DESKTOP == gnome ]]; then
@@ -142,10 +151,13 @@ ask_questions() {
         echo "I don't know that layout, try again."
     done
 
+    # The minimal CD ships an empty zoneinfo folder, so names can't be checked there.
+    # install_stage3 checks again, using the new system's list.
+    [[ ! -f /usr/share/zoneinfo/Europe/Paris ]] || check_tz=yes
     while true; do
         ask TIMEZONE "Timezone (like Europe/Paris)" UTC
         [[ $TIMEZONE =~ ^[A-Za-z0-9_+/-]+$ ]] || { echo "Not a timezone name."; continue; }
-        [[ ! -d /usr/share/zoneinfo || -f /usr/share/zoneinfo/$TIMEZONE ]] && break
+        [[ $check_tz == no || -f /usr/share/zoneinfo/$TIMEZONE ]] && break
         echo "I don't know that timezone, try again."
     done
 
@@ -176,6 +188,7 @@ confirm() {
 
   Disk:      $DISK  (WILL BE ERASED)
   Boot mode: $BOOT_MODE
+  Boot mgr:  $BOOTLOADER
   Desktop:   $DESKTOP
   Init:      $INIT
   Keyboard:  $KEYMAP
@@ -284,7 +297,7 @@ install_stage3() {
 }
 
 write_config() {
-    local cores ram_gb jobs
+    local cores ram_gb jobs root_uuid
     say "Writing settings"
 
     cores=$(nproc)
@@ -305,12 +318,35 @@ GENTOO_MIRRORS="$MIRROR"
 EOF
 
     mkdir -p "$TARGET/etc/portage/package.use"
-    echo 'sys-kernel/installkernel dracut grub' > "$TARGET/etc/portage/package.use/installkernel"
+    if [[ $BOOTLOADER == grub ]]; then
+        echo 'sys-kernel/installkernel dracut grub'
+    else
+        echo 'sys-kernel/installkernel dracut systemd systemd-boot'
+        if [[ $INIT == systemd ]]; then
+            echo 'sys-apps/systemd boot kernel-install'
+        else
+            echo 'sys-apps/systemd-utils boot kernel-install'
+        fi
+    fi > "$TARGET/etc/portage/package.use/installkernel"
+
+    # Without these, Gentoo refuses to install a kernel from inside a chroot,
+    # because it would copy the live CD's boot options.
+    root_uuid=$(blkid -s UUID -o value "$ROOT_PART")
+    [[ -n $root_uuid ]] || die "Couldn't read the ID of $ROOT_PART."
+    mkdir -p "$TARGET/etc/dracut.conf.d" "$TARGET/etc/kernel"
+    echo "kernel_cmdline=\"root=UUID=$root_uuid\"" > "$TARGET/etc/dracut.conf.d/00-easy-gentoo.conf"
+    if [[ $BOOTLOADER == systemd-boot ]]; then
+        echo "root=UUID=$root_uuid ro" > "$TARGET/etc/kernel/cmdline"
+        echo gentoo > "$TARGET/etc/kernel/entry-token"
+        if ! grep -qE '^[0-9a-f]{32}$' "$TARGET/etc/machine-id" 2>/dev/null; then
+            tr -d - < /proc/sys/kernel/random/uuid > "$TARGET/etc/machine-id"
+        fi
+    fi
     [[ $DESKTOP == none ]] ||
         echo 'media-video/pipewire sound-server' > "$TARGET/etc/portage/package.use/pipewire"
 
     {
-        echo "UUID=$(blkid -s UUID -o value "$ROOT_PART")  /     ext4  defaults,noatime  0 1"
+        echo "UUID=$root_uuid  /     ext4  defaults,noatime  0 1"
         echo "UUID=$(blkid -s UUID -o value "$SWAP_PART")  none  swap  sw                0 0"
         if [[ $BOOT_MODE == uefi ]]; then
             echo "UUID=$(blkid -s UUID -o value "$BOOT_PART")  /efi  vfat  umask=0077        0 2"
@@ -394,6 +430,41 @@ enable_service() {
     fi
 }
 
+install_bootloader() {
+    if [[ $BOOTLOADER == systemd-boot ]]; then
+        [[ -f /usr/lib/systemd/boot/efi/systemd-bootx64.efi ]] ||
+            die "systemd-boot wasn't built, so it can't be installed."
+        # This also installs the fallback copy that boots without a boot entry.
+        # In a chroot the boot entry is skipped unless --variables=yes is given.
+        if ! bootctl --esp-path=/efi --variables=yes install; then
+            warn "Couldn't add a UEFI boot entry. The fallback one should still work."
+            bootctl --esp-path=/efi --no-variables install
+        fi
+        echo 'timeout 5' > /efi/loader/loader.conf
+        return
+    fi
+
+    get --noreplace sys-boot/grub
+    if [[ $BOOT_MODE == uefi ]]; then
+        # The --removable copy boots even if the PC forgets its boot entries.
+        grub-install --target=x86_64-efi --efi-directory=/efi --removable
+        grub-install --target=x86_64-efi --efi-directory=/efi --bootloader-id=Gentoo ||
+            warn "Couldn't add a UEFI boot entry. The fallback one should still work."
+    else
+        grub-install --target=i386-pc "$DISK"
+    fi
+}
+
+# Is there a boot menu entry with a kernel and a startup image (initramfs)?
+kernel_is_bootable() {
+    if [[ $BOOTLOADER == systemd-boot ]]; then
+        grep -qs '^linux' /efi/loader/entries/*.conf && grep -qs '^initrd' /efi/loader/entries/*.conf
+    else
+        { compgen -G '/boot/initramfs*' || compgen -G '/boot/initrd*'; } >/dev/null &&
+            grep -qs '^[[:space:]]*linux' /boot/grub/grub.cfg
+    fi
+}
+
 step2() {
     local profile base wanted dm=''
     set +u; source /etc/profile || true; set -u
@@ -421,25 +492,21 @@ step2() {
     get --update --deep --newuse @world
 
     say "Installing the bootloader and kernel"
-    get --noreplace sys-boot/grub
-    if [[ $BOOT_MODE == uefi ]]; then
-        # The --removable copy boots even if the PC forgets its boot entries.
-        grub-install --target=x86_64-efi --efi-directory=/efi --removable
-        grub-install --target=x86_64-efi --efi-directory=/efi --bootloader-id=Gentoo ||
-            warn "Couldn't add a UEFI boot entry. The fallback one should still work."
-    else
-        grub-install --target=i386-pc "$DISK"
-    fi
+    install_bootloader
     get --noreplace sys-kernel/linux-firmware
     if grep -q GenuineIntel /proc/cpuinfo; then
         get --noreplace sys-firmware/intel-microcode
     fi
     get --noreplace sys-kernel/installkernel sys-kernel/gentoo-kernel-bin
-    grub-mkconfig -o /boot/grub/grub.cfg
-    compgen -G '/boot/initramfs*' >/dev/null || compgen -G '/boot/initrd*' >/dev/null ||
-        die "No startup image (initramfs) in /boot, so the system wouldn't boot."
-    grep -q '^[[:space:]]*linux' /boot/grub/grub.cfg ||
-        die "The boot menu has no kernel in it, so the system wouldn't boot."
+    [[ $BOOTLOADER != grub ]] || grub-mkconfig -o /boot/grub/grub.cfg
+    if ! kernel_is_bootable; then
+        # The kernel package can be installed while its boot files are not
+        # (after an earlier failure), so ask it to set them up again.
+        warn "The boot files are incomplete, setting them up again."
+        emerge --config sys-kernel/gentoo-kernel-bin
+        [[ $BOOTLOADER != grub ]] || grub-mkconfig -o /boot/grub/grub.cfg
+        kernel_is_bootable || die "The kernel's boot files are missing, so the system wouldn't boot."
+    fi
 
     say "Installing network and basic tools"
     get --noreplace net-misc/networkmanager app-admin/sudo app-editors/nano
@@ -489,8 +556,8 @@ write_step2() {
     {
         echo '#!/bin/bash'
         echo 'set -Eeuo pipefail'
-        declare -p DISK BOOT_MODE DESKTOP INIT LOCALE
-        declare -f say warn die get enable_service step2
+        declare -p DISK BOOT_MODE BOOTLOADER DESKTOP INIT LOCALE
+        declare -f say warn die get enable_service install_bootloader kernel_is_bootable step2
         echo step2
     } > "$TARGET$STEP2"
 }
